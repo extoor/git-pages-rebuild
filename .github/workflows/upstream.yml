@@ -1,0 +1,36 @@
+# Daily check for a new git-pages release upstream (codeberg.org/git-pages/git-pages, a Forgejo instance). Fails (red
+# badge, notice with the steps) when the latest release is newer than GITPAGES_VERSION in upstream.env: the bump is
+# done by hand, because the upstream Dockerfile may have changed (fetch-upstream.sh compares it with
+# upstream/Dockerfile) and a module bump of the Dockerfile may no longer be needed.
+name: upstream
+
+on:
+  schedule:
+    - cron: '7 6 * * *'   # daily 06:07 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Latest upstream release
+        run: |
+          set -euo pipefail
+          . ./upstream.env
+          latest=$(curl -sSf --max-time 30 --max-filesize 1048576 \
+            https://codeberg.org/api/v1/repos/git-pages/git-pages/releases/latest | jq -r .tag_name)
+          latest=${latest#v}
+          [[ "$latest" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "unexpected tag '$latest'"; exit 1; }
+          echo "built: $GITPAGES_VERSION, upstream latest: $latest"
+          if [ "$latest" != "$GITPAGES_VERSION" ] && \
+             [ "$(printf '%s\n%s\n' "$GITPAGES_VERSION" "$latest" | sort -V | tail -n 1)" = "$latest" ]; then
+            echo "::error title=new git-pages release::$latest is out (built: $GITPAGES_VERSION). Read its notes, set GITPAGES_VERSION, GITPAGES_COMMIT (git ls-remote --tags https://codeberg.org/git-pages/git-pages.git v$latest^{}) and REVISION=1 in upstream.env, check GO_MODULE_BUMPS in the Dockerfile, run ./fetch-upstream.sh, push."
+            exit 1
+          fi

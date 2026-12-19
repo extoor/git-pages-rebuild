@@ -1,0 +1,94 @@
+# Reusable test of the image (called by image.yml): fetch the upstream release of upstream.env, build for linux/amd64
+# into the runner's Docker, scan it with trivy (any HIGH or CRITICAL finding fails), check it has no shell, does not
+# run as root and reports the version, then run it the way it is deployed (read-only root file system, 65532, no
+# capabilities, /tmp and /app/data in memory): an upload without authorization must be refused, an upload of a site
+# archive in the test-only insecure mode must be served back byte for byte, and the metrics must answer. Nothing is
+# pushed here.
+name: test
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Upstream sources (upstream.env)
+        id: up
+        run: |
+          ./fetch-upstream.sh
+          . ./upstream.env
+          echo "version=$GITPAGES_VERSION" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Test build (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          load: true
+          build-args: GITPAGES_VERSION=${{ steps.up.outputs.version }}
+          tags: git-pages:scan
+      - name: trivy (HIGH, CRITICAL, fixed or not)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
+            image --exit-code 1 --severity HIGH,CRITICAL --scanners vuln,secret --no-progress git-pages:scan
+      - name: Not root, no shell, version
+        env:
+          VERSION: ${{ steps.up.outputs.version }}
+        run: |
+          test "$(docker image inspect -f '{{.Config.User}}' git-pages:scan)" = 65532:65532
+          if docker run --rm --entrypoint sh git-pages:scan -c true 2>/dev/null; then
+            echo "the image has a shell"; exit 1
+          fi
+          docker run --rm git-pages:scan -version 2>&1 | tee version.txt
+          grep -qxF "git-pages v$VERSION" version.txt
+      - name: Read-only run publishes and serves a site
+        run: |
+          set -euo pipefail
+          docker run -d --name gp-test --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --memory 256m --pids-limit 128 \
+            --tmpfs /tmp:size=64m,uid=65532,gid=65532,mode=0700 \
+            --tmpfs /app/data:size=64m,uid=65532,gid=65532,mode=0700 \
+            -p 127.0.0.1:13000:3000 -p 127.0.0.1:13002:3002 git-pages:scan
+          for _ in $(seq 1 30); do
+            curl -sf -o /dev/null http://127.0.0.1:13002/metrics && break
+            sleep 1
+          done
+          curl -sSf -o /dev/null http://127.0.0.1:13002/metrics
+          mkdir -p site
+          printf '<!doctype html><title>t</title><p>%s</p>\n' "$(openssl rand -hex 16)" > site/index.html
+          tar -C site -cf site.tar index.html
+          # no authorization configured: the upload must be refused
+          code=$(curl -s -o refused.txt -w '%{http_code}' -X PUT -H 'Host: site.test' \
+            -H 'Content-Type: application/x-tar' --data-binary @site.tar http://127.0.0.1:13000/)
+          echo "upload without authorization: HTTP $code"; cat refused.txt
+          case "$code" in 401 | 403) ;; *) exit 1 ;; esac
+          docker rm -f gp-test >/dev/null
+          # the insecure mode (tests only) lets any upload through
+          docker run -d --name gp-test --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --memory 256m --pids-limit 128 \
+            --tmpfs /tmp:size=64m,uid=65532,gid=65532,mode=0700 \
+            --tmpfs /app/data:size=64m,uid=65532,gid=65532,mode=0700 \
+            -e PAGES_INSECURE=1 -p 127.0.0.1:13000:3000 git-pages:scan
+          for _ in $(seq 1 30); do
+            docker logs gp-test 2>&1 | grep -q 'serve: ready' && break
+            sleep 1
+          done
+          curl -sSf -X PUT -H 'Host: site.test' -H 'Content-Type: application/x-tar' \
+            --data-binary @site.tar http://127.0.0.1:13000/
+          curl -sSf -H 'Host: site.test' -o got.html http://127.0.0.1:13000/
+          cmp site/index.html got.html
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: other.test' http://127.0.0.1:13000/)
+          echo "unknown site: HTTP $code"
+          test "$code" = 404
+          docker logs gp-test 2>&1 | tail -n 20
+          docker rm -f gp-test >/dev/null
